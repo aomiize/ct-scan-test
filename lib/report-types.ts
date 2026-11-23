@@ -1,4 +1,5 @@
 import type { EdgePayload } from './edge';
+import type { SemanticFlag } from './semantic';
 
 /** De-identified metrics: the only data sent to the language model. */
 export interface AnalysisPayload {
@@ -51,6 +52,8 @@ export interface GeneratedReport {
   narrative: Narrative;
   /** Numbers in the narrative that do not match any value in the payload. */
   unverifiedNumbers: string[];
+  /** Statements that contradict the payload or the quality checks (lib/semantic.ts). */
+  semanticFlags?: SemanticFlag[];
   model?: string;
   temperature?: number;
   latencyMs?: number;
@@ -61,7 +64,7 @@ export interface GeneratedReport {
   fallbackReason?: string;
   request?: unknown;
   rawResponse?: string;
-  /** The eight-field payload exactly as it left the edge device. */
+  /** The payload (eight measurements and four quality codes) exactly as it left the edge device. */
   transmitted?: EdgePayload;
 }
 

@@ -119,8 +119,9 @@ INFERENCE_API_KEY=change-me
 - **Vertebra detection in parallel:** with `AUTO_L3=1`, T12/L3/L4 detection runs at the same time as nnU-Net on
   the whole scan (`PARALLEL_VERTEBRAE=1`, default). Optional `CROP_T12_L4=1` segments only T12–L4 plus 20 mm.
 - **FP16:** nnU-Net already runs inference in mixed precision (`torch.autocast`) on the GPU; nothing to set.
-- **T12–L4 range:** with `AUTO_L3=1` and TotalSegmentator installed, the server also finds T12 and L4 (labels 51, 52)
-  so the eight transmitted values cover exactly T12–L4. Change the list with `VERTEBRAE="T12 L3 L4"`.
+- **T12–L4 range:** with `AUTO_L3=1` and TotalSegmentator installed, the server also finds T11–L5 (labels 50–56)
+  so the eight transmitted values cover exactly T12–L4 when both are in the scan, and the report names the levels
+  actually covered (for example L1–L3) when they are not. Change the list with `VERTEBRAE="T12 L3 L4"`.
 
 Fix the clocks before every benchmark, otherwise results are not comparable:
 

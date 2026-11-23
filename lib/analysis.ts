@@ -1,5 +1,6 @@
 import type { EdgeCheck, EdgePayload } from './edge';
 import type { EdgeRange } from './edge-build';
+import type { QualityCheck } from './quality';
 import type { AnalysisPayload, GeneratedReport, SignatureResult } from './report-types';
 import type { Cursor, LabelMap, MaskState, Patient, Volume, WindowLevel } from './types';
 import type { VolumeStats } from './volumetrics';
@@ -47,10 +48,12 @@ export interface Analysis {
   lut: Uint8Array;
   payload: AnalysisPayload | null;
   payloadKey: string;
-  /** The eight de-identified numbers that are the only data sent off the device, and their whitelist check. */
+  /** The de-identified numbers that are the only data sent off the device, and their whitelist check. */
   edge: EdgePayload | null;
   edgeRange: EdgeRange | null;
   edgeCheck: EdgeCheck | null;
+  /** HU, spacing and coverage checks run before the payload is built. */
+  quality: QualityCheck | null;
   report: DraftReport | null;
   signature: SignatureResult | null;
   run: RunRecord | null;

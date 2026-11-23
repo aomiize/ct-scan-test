@@ -86,7 +86,7 @@ export default function AIReport({ a, busy, onGenerate, onPrint, onEdit, onSign 
             <div className="panel empty-block">
               <p className="empty">
                 {a.llm?.configured
-                  ? `Generate a draft with ${a.llm.model}. Only the eight de-identified numbers shown on the Transmitted JSON tab are sent (T12–L4 volumes and muscle density); the L3 indices above stay on this device.`
+                  ? `Generate a draft with ${a.llm.model}. Only the numbers shown on the Transmitted JSON tab are sent (eight measurements over ${a.quality?.coverage.label ?? 'the analysed range'} and four quality codes); the L3 indices above stay on this device.`
                   : 'No language model is configured (LLM_URL). A rule-based draft can be written from the measured values instead.'}
               </p>
             </div>
@@ -98,6 +98,16 @@ export default function AIReport({ a, busy, onGenerate, onPrint, onEdit, onSign 
                 </p>
               )}
               {stale && !signed && <p className="banner warn">The metrics changed after this draft was written. Regenerate before signing.</p>}
+              {report.semanticFlags && report.semanticFlags.length > 0 && (
+                <div className="banner warn">
+                  Consistency check: {report.semanticFlags.length} statement{report.semanticFlags.length > 1 ? 's' : ''} in the draft do not fit the measurements or the quality checks. Check or edit them before signing.
+                  <ul style={{ margin: '6px 0 0 18px' }}>
+                    {report.semanticFlags.map((f, i) => (
+                      <li key={i}><b>{f.message}</b>: <i>“{f.text.length > 160 ? f.text.slice(0, 160) + '…' : f.text}”</i></li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               {report.unverifiedNumbers.length > 0 && (
                 <p className="banner warn">
                   These numbers in the draft do not match any measured value: <b className="mono">{report.unverifiedNumbers.join(', ')}</b>. Check or remove them before signing.

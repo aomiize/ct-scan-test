@@ -27,6 +27,7 @@ import { buildLut, stepCursor } from '@/lib/views';
 import { volumeStats } from '@/lib/volumetrics';
 import { validateEdgePayload } from '@/lib/edge';
 import { buildEdgePayload, edgeRange } from '@/lib/edge-build';
+import { assessQuality } from '@/lib/quality';
 import { postJob, type Progress } from '@/lib/job-client';
 
 const VIEWS: ViewName[] = ['axial', 'coronal', 'sagittal'];
@@ -112,13 +113,16 @@ export default function Workstation() {
     [ref, vol, mask, labels, scheme, stats, patient, l3, sample],
   );
   const payloadKey = useMemo(() => (payload ? JSON.stringify(payload) : ''), [payload]);
-  // The eight numbers that leave the device (T12–L4 if the vertebrae were found), checked against the whitelist.
+  // The numbers that leave the device (eight measurements over the analysed range plus four quality codes), checked against the whitelist.
   // Keyed on label names and roles only, so toggling a label's visibility does not recompute the body volume.
   const labelKey = JSON.stringify(Object.entries(labels).map(([L, d]) => [L, d.name, d.role]));
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const range = useMemo(() => (stats ? edgeRange(labels, stats) : null), [labelKey, stats]);
+  // Quality checks before anything is sent: HU calibration, voxel spacing, and the vertebral levels actually covered.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const edge = useMemo(() => (vol && mask && range ? buildEdgePayload(vol, mask.data, labels, range) : null), [vol, mask, labelKey, range]);
+  const quality = useMemo(() => (vol && stats && range ? assessQuality(vol, labels, stats, range) : null), [vol, labelKey, stats, range]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const edge = useMemo(() => (vol && mask && range && quality ? buildEdgePayload(vol, mask.data, labels, range, quality) : null), [vol, mask, labelKey, range, quality]);
   const edgeCheck = useMemo(() => (edge ? validateEdgePayload(edge) : null), [edge]);
 
   // ---- theme ----
@@ -461,7 +465,7 @@ export default function Workstation() {
       });
       let g: GeneratedReport;
       if (llm?.configured && !edge) {
-        g = rules('no segmentation: the eight-field payload needs a tissue mask');
+        g = rules('no segmentation: the payload needs a tissue mask');
         log('WARN', 'REPORT', 'no segmentation loaded; nothing sent to the language model, rule-based draft written');
       } else if (llm?.configured && edge) {
         const check = validateEdgePayload(edge);
@@ -471,13 +475,19 @@ export default function Workstation() {
           throw new Error(`Payload blocked by the whitelist check: ${check.errors.join('; ')}`);
         }
         const body = JSON.stringify(edge);
-        log('INFO', 'PRIVACY', `whitelist check passed: 8 numeric fields, ${check.bytes} bytes, no identifiers`);
+        log('INFO', 'PRIVACY', `whitelist check passed: 8 measurements + 4 quality codes, ${check.bytes} bytes, no identifiers`);
+        if (quality) {
+          log(quality.hu.ok ? 'INFO' : 'WARN', 'QUALITY', `HU: ${quality.hu.reason}`);
+          log(quality.spacing.status === 1 ? 'INFO' : 'WARN', 'QUALITY', `spacing: ${quality.spacing.reason}`);
+          log(quality.coverage.expected ? 'INFO' : 'WARN', 'QUALITY', `range: ${quality.coverage.reason}`);
+          if (quality.disabled.length) log('WARN', 'QUALITY', `not sent: ${quality.disabled.map((d) => `${d.field} (${d.reason})`).join(', ')}`);
+        }
         log('INFO', 'REPORT', `sending ${check.bytes} bytes to ${llm.model}`);
         try {
           const r = await postJob('/api/report', { headers: { 'Content-Type': 'application/json' }, body }, (p) => setStatus({ text: progressText(p, `Waiting for ${llm.model}`) }));
           if (!r.ok) throw new Error(await errorText(r));
           g = (await r.json()) as GeneratedReport;
-          log('SUCCESS', 'REPORT', `draft received in ${g.latencyMs} ms${(g.attempts ?? 1) > 1 ? ' after a retry' : ''}${g.unverifiedNumbers.length ? `; ${g.unverifiedNumbers.length} unverified numbers` : ''}`);
+          log('SUCCESS', 'REPORT', `draft received in ${g.latencyMs} ms${(g.attempts ?? 1) > 1 ? ' after a retry' : ''}${g.unverifiedNumbers.length ? `; ${g.unverifiedNumbers.length} unverified numbers` : ''}${g.semanticFlags?.length ? `; ${g.semanticFlags.length} consistency flags` : ''}`);
         } catch (err) {
           // Keep the workflow moving: fall back to the rule-based draft and say why.
           const reason = (err as Error).message;
@@ -496,7 +506,7 @@ export default function Workstation() {
     } finally {
       setReportBusy(false);
     }
-  }, [payload, payloadKey, llm, edge]);
+  }, [payload, payloadKey, llm, edge, quality]);
 
   const editNarrative = (n: Narrative) => setReport((r) => (r ? { ...r, narrative: n, edited: true } : r));
 
@@ -589,7 +599,7 @@ export default function Workstation() {
     };
   }, [loadCT]);
 
-  const a: Analysis = { vol, ctName, sample, mask, labels, scheme, stats, patient, l3, cur, wl, lut, payload, payloadKey, edge, edgeRange: range, edgeCheck, report, signature, run, llm };
+  const a: Analysis = { vol, ctName, sample, mask, labels, scheme, stats, patient, l3, cur, wl, lut, payload, payloadKey, edge, edgeRange: range, edgeCheck, quality, report, signature, run, llm };
 
   const viewport = (name: ViewName, title?: string) => (
     <Viewport

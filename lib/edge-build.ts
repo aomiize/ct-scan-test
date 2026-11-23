@@ -1,4 +1,5 @@
 import type { EdgePayload } from './edge';
+import { levelCode, type QualityCheck } from './quality';
 import type { LabelMap, Role, Volume } from './types';
 import type { VolumeStats } from './volumetrics';
 
@@ -75,8 +76,11 @@ function bodySliceCount(vol: Volume, mask: Uint8Array, k: number, inBody: Uint8A
   return n;
 }
 
-/** Compute the eight edge fields over the given axial range. Runs in the browser; nothing here is transmitted. */
-export function buildEdgePayload(vol: Volume, mask: Uint8Array, labels: LabelMap, range: EdgeRange): EdgePayload {
+/**
+ * Compute the eight measurements over the given axial range plus the four quality codes. Measurements that a failed
+ * check makes meaningless are sent as null. Runs in the browser; nothing here is transmitted.
+ */
+export function buildEdgePayload(vol: Volume, mask: Uint8Array, labels: LabelMap, range: EdgeRange, q: QualityCheck): EdgePayload {
   const { nx, ny, sx, sy, sz, data } = vol;
   const plane = nx * ny;
   const voxel = sx * sy * sz;
@@ -99,14 +103,20 @@ export function buildEdgePayload(vol: Volume, mask: Uint8Array, labels: LabelMap
     nBody += bodySliceCount(vol, mask, k, inBody, comp, stack);
   }
   const mm3 = (n: number) => Math.round(n * voxel);
+  const off = new Set(q.disabled.map((d) => d.field));
+  const keep = <T extends number | null>(f: string, v: T) => (off.has(f) ? null : v);
   return {
-    muscle_volume_mm3: mm3(nMuscle),
-    muscle_density_hu: nMuscle ? Math.round((sumMuscle / nMuscle) * 10) / 10 : null,
-    sfat_volume_mm3: mm3(nS),
-    vfat_volume_mm3: mm3(nV),
-    mfat_volume_mm3: mm3(nM),
-    total_fat_volume_mm3: mm3(nS + nV + nM),
-    body_volume_mm3: mm3(nBody),
-    body_height_mm: Math.round((range.kMax - range.kMin + 1) * sz * 10) / 10,
+    muscle_volume_mm3: keep('muscle_volume_mm3', mm3(nMuscle)),
+    muscle_density_hu: keep('muscle_density_hu', nMuscle ? Math.round((sumMuscle / nMuscle) * 10) / 10 : null),
+    sfat_volume_mm3: keep('sfat_volume_mm3', mm3(nS)),
+    vfat_volume_mm3: keep('vfat_volume_mm3', mm3(nV)),
+    mfat_volume_mm3: keep('mfat_volume_mm3', mm3(nM)),
+    total_fat_volume_mm3: keep('total_fat_volume_mm3', mm3(nS + nV + nM)),
+    body_volume_mm3: keep('body_volume_mm3', mm3(nBody)),
+    body_height_mm: keep('body_height_mm', Math.round((range.kMax - range.kMin + 1) * sz * 10) / 10),
+    range_top_level: q.coverage.top ? levelCode(q.coverage.top) : 0,
+    range_bottom_level: q.coverage.bottom ? levelCode(q.coverage.bottom) : 0,
+    hu_calibrated: q.hu.ok ? 1 : 0,
+    spacing_status: q.spacing.status,
   };
 }

@@ -1,9 +1,11 @@
 /**
- * The edge → server contract: exactly eight de-identified numbers.
+ * The edge → server contract: eight de-identified measurements plus four quality codes.
  *
  * This file is shared by the browser (builds and checks the payload before it is sent) and the report route
  * (checks it again before anything reaches the language model). Because every field must be a number, the payload
- * cannot carry a name, an ID, a date or a DICOM tag, whatever a bug elsewhere might put in it.
+ * cannot carry a name, an ID, a date or a DICOM tag, whatever a bug elsewhere might put in it. The quality codes are
+ * small integers from fixed sets: they say which vertebral levels the range covers and whether the HU and spacing
+ * checks passed, so the report can name the real range and skip interpretations the data cannot support.
  */
 
 export const EDGE_FIELDS = [
@@ -18,7 +20,25 @@ export const EDGE_FIELDS = [
 ] as const;
 
 export type EdgeField = (typeof EDGE_FIELDS)[number];
-export type EdgePayload = Record<EdgeField, number | null>;
+
+/** Quality codes: integers only, each from a fixed set (see QC_ALLOWED). */
+export const QC_FIELDS = ['range_top_level', 'range_bottom_level', 'hu_calibrated', 'spacing_status'] as const;
+export type QcField = (typeof QC_FIELDS)[number];
+/** Level codes: 0 = not identified, 1–12 = T1–T12, 13–17 = L1–L5, 18 = S1 (lib/quality.ts LEVELS). */
+export const QC_ALLOWED: Record<QcField, number[]> = {
+  range_top_level: Array.from({ length: 19 }, (_, i) => i),
+  range_bottom_level: Array.from({ length: 19 }, (_, i) => i),
+  hu_calibrated: [0, 1],
+  spacing_status: [0, 1, 2],
+};
+export const QC_FIELD_INFO: Record<QcField, string> = {
+  range_top_level: 'Top vertebral level of the analysed range (0 = not identified)',
+  range_bottom_level: 'Bottom vertebral level of the analysed range (0 = not identified)',
+  hu_calibrated: 'Volume is HU-calibrated CT (1) or not (0)',
+  spacing_status: 'Voxel spacing: 1 = from header, 2 = assumed 1 × 1 × 1 mm, 0 = implausible',
+};
+
+export type EdgePayload = Record<EdgeField, number | null> & Record<QcField, number>;
 
 export const EDGE_FIELD_INFO: Record<EdgeField, { label: string; unit: string }> = {
   muscle_volume_mm3: { label: 'Muscle volume', unit: 'mm³' },
@@ -28,10 +48,10 @@ export const EDGE_FIELD_INFO: Record<EdgeField, { label: string; unit: string }>
   mfat_volume_mm3: { label: 'Intramuscular fat volume', unit: 'mm³' },
   total_fat_volume_mm3: { label: 'Total fat volume', unit: 'mm³' },
   body_volume_mm3: { label: 'Body volume', unit: 'mm³' },
-  body_height_mm: { label: 'Segment height (T12–L4)', unit: 'mm' },
+  body_height_mm: { label: 'Height of the analysed range', unit: 'mm' },
 };
 
-/** Largest serialised size accepted. Eight numbers fit in well under 400 bytes. */
+/** Largest serialised size accepted. An admissible payload is at most 428 bytes. */
 export const EDGE_MAX_BYTES = 1024;
 
 export interface EdgeCheck {
@@ -41,8 +61,9 @@ export interface EdgeCheck {
 }
 
 /**
- * Whitelist validation. Blocks the payload if it is not a plain object, has any key outside the eight fields,
- * misses one, holds anything but a finite number or null, or is larger than EDGE_MAX_BYTES.
+ * Whitelist validation. Blocks the payload if it is not a plain object, has any key outside the twelve fields,
+ * misses one, holds anything but a finite number or null in a measurement, holds anything but an allowed integer
+ * in a quality code, or is larger than EDGE_MAX_BYTES.
  */
 export function validateEdgePayload(o: unknown): EdgeCheck {
   const errors: string[] = [];
@@ -55,8 +76,8 @@ export function validateEdgePayload(o: unknown): EdgeCheck {
   if (!o || typeof o !== 'object' || Array.isArray(o) || Object.getPrototypeOf(o) !== Object.prototype) {
     return { ok: false, errors: ['payload must be a plain JSON object'], bytes };
   }
-  const allowed = new Set<string>(EDGE_FIELDS);
-  for (const k of Object.keys(o)) if (!allowed.has(k)) errors.push(`field "${k}" is not in the eight-field whitelist`);
+  const allowed = new Set<string>([...EDGE_FIELDS, ...QC_FIELDS]);
+  for (const k of Object.keys(o)) if (!allowed.has(k)) errors.push(`field "${k}" is not in the whitelist`);
   for (const k of EDGE_FIELDS) {
     if (!(k in o)) {
       errors.push(`field "${k}" is missing`);
@@ -66,9 +87,31 @@ export function validateEdgePayload(o: unknown): EdgeCheck {
     if (v !== null && (typeof v !== 'number' || !Number.isFinite(v))) errors.push(`field "${k}" must be a number (got ${typeof v})`);
     else if (typeof v === 'number' && v < 0 && k !== 'muscle_density_hu') errors.push(`field "${k}" cannot be negative`);
   }
-  if (!errors.length && EDGE_FIELDS.every((k) => (o as EdgePayload)[k] == null)) errors.push('all fields are empty');
+  for (const k of QC_FIELDS) {
+    if (!(k in o)) {
+      errors.push(`field "${k}" is missing`);
+      continue;
+    }
+    const v = (o as Record<string, unknown>)[k];
+    if (typeof v !== 'number' || !QC_ALLOWED[k].includes(v)) errors.push(`field "${k}" must be one of ${QC_ALLOWED[k][0]}…${QC_ALLOWED[k].at(-1)}`);
+  }
+  if (!errors.length && EDGE_FIELDS.every((k) => (o as EdgePayload)[k] == null)) errors.push('all measurements are empty');
   if (bytes > EDGE_MAX_BYTES) errors.push(`payload is ${bytes} bytes, limit ${EDGE_MAX_BYTES}`);
   return { ok: errors.length === 0, errors, bytes };
+}
+
+/**
+ * Server-side guard: measurements that a failed check makes meaningless are cleared even if the browser sent them,
+ * so the prompt never sees a density from a non-HU volume.
+ */
+export function enforceQuality(p: EdgePayload): EdgePayload {
+  const q = { ...p };
+  if (q.hu_calibrated !== 1) {
+    q.muscle_density_hu = null;
+    q.body_volume_mm3 = null;
+  }
+  if (q.spacing_status === 0) for (const k of EDGE_FIELDS) if (k !== 'muscle_density_hu') q[k] = null;
+  return q;
 }
 
 /**

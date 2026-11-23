@@ -3,7 +3,8 @@
 import { useState } from 'react';
 import type { Analysis } from '@/lib/analysis';
 import { copyText, downloadText } from '@/lib/download';
-import { deriveIndices, EDGE_FIELD_INFO, EDGE_FIELDS } from '@/lib/edge';
+import { deriveIndices, EDGE_FIELD_INFO, EDGE_FIELDS, QC_FIELD_INFO, QC_FIELDS } from '@/lib/edge';
+import { levelName } from '@/lib/quality';
 
 function Block({ title, sub, value, file, extra }: { title: string; sub: string; value: unknown; file: string; extra?: React.ReactNode }) {
   const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
@@ -32,29 +33,26 @@ export default function TransmittedJson({ a }: { a: Analysis }) {
   const edge = sent?.transmitted ?? a.edge;
   const check = a.edgeCheck;
   const range = a.edgeRange;
+  const q = a.quality;
 
   return (
     <div className="page">
       <p className="banner">
-        Only the eight numbers below leave this device. They are checked against a fixed eight-field whitelist in the browser and again on the
-        server before the language model is called; a payload with any other field, or any value that is not a number, is blocked. CT images,
-        masks, file names, patient details and DICOM tags never leave the device.
+        Only the numbers below leave this device: eight measurements and four quality codes. They are checked against a fixed whitelist in the
+        browser and again on the server before the language model is called; a payload with any other field, any value that is not a number, or
+        a quality code outside its fixed set is blocked. CT images, masks, file names, patient details and DICOM tags never leave the device.
       </p>
 
       {!edge ? (
-        <section className="panel"><p className="empty">Run or load a segmentation to produce the eight-field payload.</p></section>
+        <section className="panel"><p className="empty">Run or load a segmentation to produce the payload.</p></section>
       ) : (
         <>
           <section className="panel">
             <div className="panel-head">
               <div>
-                <h3>De-identified biomarkers (8 fields)</h3>
+                <h3>De-identified biomarkers (8 measurements)</h3>
                 <p>
-                  {range?.source === 'vertebrae'
-                    ? `T12–L4, axial slices ${range.kMin + 1}–${range.kMax + 1} (vertebrae found by the segmentation server)`
-                    : range
-                      ? `Segmented range, slices ${range.kMin + 1}–${range.kMax + 1}. T12/L4 not found, so this is not exactly T12–L4`
-                      : ''}
+                  {range ? `Analysed range: ${q?.coverage.label ?? ''}, axial slices ${range.kMin + 1}–${range.kMax + 1}` : ''}
                 </p>
               </div>
               <div className="row">
@@ -83,11 +81,38 @@ export default function TransmittedJson({ a }: { a: Analysis }) {
             </div>
             {range?.source !== 'vertebrae' && (
               <p className="banner warn" style={{ marginTop: 8 }}>
-                T12 and L4 were not both found, so volumes and height cover every slice with tissue labels. Run segmentation with AUTO_L3=1 and
-                TotalSegmentator installed on the edge device to get the exact T12–L4 range.
+                T12 and L4 were not both found, so volumes and height cover every slice with tissue labels ({q?.coverage.label}). The report names
+                this range instead of T12–L4. Run segmentation with AUTO_L3=1 and TotalSegmentator installed on the edge device to find the vertebrae.
               </p>
             )}
           </section>
+
+          {q && (
+            <section className="panel">
+              <div className="panel-head">
+                <div><h3>Quality checks (4 codes sent)</h3><p>Run before the payload is built. A failed check disables the measurements that depend on it.</p></div>
+                <div className="row">
+                  {q.hu.ok && q.spacing.status === 1 && q.coverage.expected ? <span className="pill ok">✓ all checks passed</span> : <span className="pill bad">! {q.disabled.length ? `${q.disabled.length} measurements disabled` : 'check the range'}</span>}
+                </div>
+              </div>
+              <div className="scroll-x">
+                <table className="m">
+                  <thead><tr><th>Check</th><th style={{ textAlign: 'left' }}>Result</th><th>Code sent</th></tr></thead>
+                  <tbody>
+                    <tr><td>Hounsfield units</td><td style={{ textAlign: 'left', fontFamily: 'var(--sans)' }}>{q.hu.ok ? '✓ ' : '✕ '}{q.hu.reason}</td><td className="mono">hu_calibrated = {edge.hu_calibrated}</td></tr>
+                    <tr><td>Voxel spacing</td><td style={{ textAlign: 'left', fontFamily: 'var(--sans)' }}>{q.spacing.status === 1 ? '✓ ' : q.spacing.status === 2 ? '! ' : '✕ '}{q.spacing.reason}</td><td className="mono">spacing_status = {edge.spacing_status}</td></tr>
+                    <tr><td>Vertebral coverage</td><td style={{ textAlign: 'left', fontFamily: 'var(--sans)' }}>{q.coverage.expected ? '✓ ' : '! '}{q.coverage.reason}</td><td className="mono">{levelName(edge.range_top_level) ?? '0'} – {levelName(edge.range_bottom_level) ?? '0'}</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              {q.disabled.length > 0 && (
+                <p className="banner warn" style={{ marginTop: 8 }}>
+                  Not sent (null): {q.disabled.map((d) => `${EDGE_FIELD_INFO[d.field as keyof typeof EDGE_FIELD_INFO]?.label ?? d.field} — ${d.reason}`).join('; ')}.
+                </p>
+              )}
+              <p className="small" style={{ marginTop: 8 }}>{QC_FIELDS.map((k) => `${k}: ${QC_FIELD_INFO[k]}`).join(' · ')}</p>
+            </section>
+          )}
 
           <Block
             title={sent ? 'Payload (as sent)' : 'Payload'}
@@ -97,7 +122,7 @@ export default function TransmittedJson({ a }: { a: Analysis }) {
           />
           <Block
             title="Derived indices"
-            sub="Computed from the eight values at the prompt stage. They add no new information about the patient."
+            sub="Computed from the eight measurements at the prompt stage. They add no new information about the patient."
             value={deriveIndices(edge)}
             file={`${ref}_derived.json`}
           />

@@ -15,7 +15,7 @@ MODEL (env var) picks the backend:
   totalseg  TotalSegmentator, task from TOTALSEG_TASK (default tissue_types: 1 SAT, 2 torso fat, 3 muscle).
             tissue_types needs a TotalSegmentator licence (free for non-commercial use):
               totalseg_set_license -l <your key>
-            AUTO_L3=1 (default) also runs the free "total" model on the vertebrae in VERTEBRAE (default "T12 L3 L4")
+            AUTO_L3=1 (default) also runs the free "total" model on the vertebrae in VERTEBRAE (default "T11 T12 L1 L2 L3 L4 L5")
             and adds them as labels 50 (L3), 51 (T12), 52 (L4), so the viewer sets the L3 slice and the T12–L4
             range by itself. TOTALSEG_FAST=1 uses the faster 3 mm models.
             TOTALSEG_THREADS=1 lowers memory use (fewer worker processes).
@@ -66,8 +66,9 @@ TOTALSEG_FAST = os.environ.get("TOTALSEG_FAST", "0") == "1"
 TOTALSEG_THREADS = os.environ.get("TOTALSEG_THREADS", "")
 L3_LABEL = 50
 # Vertebrae found by TotalSegmentator and merged into the mask. L3 sets the analysis slice; T12 and L4 bound the
-# T12–L4 range used for the volume metrics.
-VERTEBRAE = os.environ.get("VERTEBRAE", "T12 L3 L4").split()
+# T12–L4 range used for the volume metrics. The others let the browser name the levels a scan actually covers
+# (for example "L1–L3") when T12 or L4 is outside the scan; TotalSegmentator labels them all in one pass.
+VERTEBRAE = os.environ.get("VERTEBRAE", "T11 T12 L1 L2 L3 L4 L5").split()
 VERT_LABELS = {"L3": 50, "T12": 51, "L4": 52, "L1": 53, "L2": 54, "L5": 55, "T11": 56}
 DISABLE_TTA = os.environ.get("DISABLE_TTA", "1") == "1"
 # Optional (off by default, because the whole body is segmented): find T12-L4 first and run nnU-Net only on that

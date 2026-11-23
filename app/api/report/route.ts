@@ -2,7 +2,9 @@ import { protect } from '@/lib/auth';
 import { createHash } from 'node:crypto';
 import { NextRequest } from 'next/server';
 import { asyncable } from '@/lib/server/jobs';
-import { deriveIndices, EDGE_FIELD_INFO, EDGE_FIELDS, type EdgePayload, validateEdgePayload } from '@/lib/edge';
+import { deriveIndices, EDGE_FIELD_INFO, EDGE_FIELDS, enforceQuality, type EdgePayload, validateEdgePayload } from '@/lib/edge';
+import { levelName } from '@/lib/quality';
+import { semanticFlags } from '@/lib/semantic';
 import { unverifiedNumbers } from '@/lib/payload';
 import type { GeneratedReport, Narrative } from '@/lib/report-types';
 import { audit, llmConfig, proxyUser } from '@/lib/server/config';
@@ -12,15 +14,21 @@ export const dynamic = 'force-dynamic';
 export const maxDuration = 180;
 
 const SYSTEM = `You draft CT body-composition reports for a physician, who will review and sign them.
-The data are eight de-identified volumetric measurements of the abdominal segment from vertebra T12 to L4,
-produced by automated segmentation on an edge device, plus indices derived from them. Nothing else is known
-about the patient: no sex, age, height, weight or history.
+The data are eight de-identified volumetric measurements of an abdominal segment, produced by automated segmentation
+on an edge device, plus indices derived from them and the results of automatic data-quality checks. Nothing else is
+known about the patient: no sex, age, height, weight or history.
 Rules:
 - Use only the numbers you are given. Never invent, estimate, convert or calculate values; every percentage and ratio
   you need is already in "Derived indices". Quote each one under its exact name (for example, sfat_share_of_body_pct
   is the subcutaneous fat share; total_fat_share_of_body_pct is all fat together).
 - Write volumes in cm³, using the values under "Volumes in cm³". Do not write mm³ or "million".
-- If a value is null, say it is not available.
+- If a value is null, say it is not available, and give the reason from "Data-quality checks" when there is one.
+- Name the analysed range exactly as given under "Analysed range". Do not mention any other vertebral level, and do
+  not call the range T12–L4 unless it says so.
+- Describe only skeletal muscle, subcutaneous, visceral and intermuscular fat. Do not comment on organs, bone,
+  vessels or lesions: they were not analysed.
+- If the muscle density is not available, do not discuss muscle quality, attenuation or myosteatosis at all.
+- If the checks say the voxel spacing is assumed, say that the volumes are approximate.
 - There are no reference ranges for these volumes. Do not call a volume or a share low, normal or high; describe the
   values and the fat distribution instead.
 - Muscle density: use the "myosteatosis" field as given. Its cut-offs (33 and 41 HU, Martin 2013) come from a single
@@ -38,6 +46,18 @@ Write:
 Reply with one JSON object and nothing else:
 {"summary": string, "examination": string, "muscle": string, "adipose": string, "recommendations": string[], "limitations": string}`;
 
+/** The analysed range and the quality checks, in words, from the four quality codes. */
+function qualityLines(p: EdgePayload) {
+  const top = levelName(p.range_top_level), bottom = levelName(p.range_bottom_level);
+  const range = top && bottom ? (top === bottom ? `vertebral level ${top}` : `vertebral levels ${top} to ${bottom}`) : 'the segmented slices; vertebral levels were not identified';
+  return [
+    `Analysed range: ${range}${p.body_height_mm != null ? `, ${p.body_height_mm} mm high` : ''}.`,
+    'Data-quality checks:',
+    `- Hounsfield units: ${p.hu_calibrated ? 'the volume is HU-calibrated CT.' : 'the volume is NOT HU-calibrated (for example an 8-bit image), so muscle density, myosteatosis and body volume are not available.'}`,
+    `- Voxel spacing: ${p.spacing_status === 1 ? 'taken from the image header.' : p.spacing_status === 2 ? 'assumed (1 × 1 × 1 mm), so all volumes are approximate.' : 'implausible, so volumes are not available.'}`,
+  ];
+}
+
 /** The user message: the eight values with labels and units, the derived indices, and readable cm³ versions. */
 function userMessage(p: EdgePayload) {
   const cm3 = (v: number | null) => (v == null ? null : Math.round(v / 100) / 10);
@@ -46,11 +66,13 @@ function userMessage(p: EdgePayload) {
   );
   const lines = EDGE_FIELDS.map((k) => `- ${EDGE_FIELD_INFO[k].label}: ${p[k] ?? 'null'} ${EDGE_FIELD_INFO[k].unit}`);
   return [
-    'Measurements (T12–L4 segment), as transmitted:',
+    ...qualityLines(p),
+    '',
+    'Measurements over the analysed range, as transmitted:',
     ...lines,
     '',
     'Same values as JSON:',
-    JSON.stringify(p),
+    JSON.stringify(Object.fromEntries(EDGE_FIELDS.map((k) => [k, p[k]]))),
     '',
     'Volumes in cm³ (use these in the report):',
     JSON.stringify(readable),
@@ -79,14 +101,15 @@ async function handle(req: NextRequest): Promise<Response> {
   } catch {
     return new Response('Request body must be JSON.', { status: 400 });
   }
-  // Second whitelist check (the browser checks first). Anything but the eight numeric fields is refused here,
-  // before a single byte reaches the language model.
+  // Second whitelist check (the browser checks first). Anything but the eight measurements and four quality codes is
+  // refused here, before a single byte reaches the language model.
   const check = validateEdgePayload(body);
   if (!check.ok) {
     audit('report.blocked', { user: proxyUser(req.headers), errors: check.errors });
     return new Response(`Payload blocked by the whitelist check: ${check.errors.join('; ')}.`, { status: 422 });
   }
-  const payload = body as EdgePayload;
+  // Measurements a failed quality check makes meaningless are cleared here too, whatever the browser sent.
+  const payload = enforceQuality(body as EdgePayload);
   const payloadSha256 = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 
   const messages: Msg[] = [
@@ -147,6 +170,7 @@ async function handle(req: NextRequest): Promise<Response> {
     narrative,
     unverifiedNumbers: unverifiedNumbers(text, payload, deriveIndices(payload), [33, 41, 2013],
       EDGE_FIELDS.map((k) => (payload[k] == null ? null : payload[k]! / 1000))),
+    semanticFlags: semanticFlags(text, payload),
     model: c.model,
     temperature: c.temperature,
     latencyMs: Date.now() - started,
@@ -156,7 +180,7 @@ async function handle(req: NextRequest): Promise<Response> {
     transmitted: payload,
     rawResponse: raw,
   };
-  audit('report.response', { payload_sha256: payloadSha256, ms: result.latencyMs, attempts, json_mode: jsonMode, unverified: result.unverifiedNumbers.length });
+  audit('report.response', { payload_sha256: payloadSha256, ms: result.latencyMs, attempts, json_mode: jsonMode, unverified: result.unverifiedNumbers.length, semantic: result.semanticFlags?.length ?? 0 });
   return Response.json(result);
 }
 
