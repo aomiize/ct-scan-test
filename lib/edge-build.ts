@@ -26,6 +26,8 @@ export function edgeRange(labels: LabelMap, st: VolumeStats): EdgeRange | null {
 }
 
 const BODY_HU = -500;
+/** Standard skeletal-muscle window for mean attenuation; voxels outside it (fat or air at the mask edge, metal) are not averaged. */
+const MUSCLE_HU_MIN = -29, MUSCLE_HU_MAX = 150;
 
 /**
  * Voxels inside the body on one axial slice: HU above -500, largest 4-connected piece (drops the table and
@@ -87,7 +89,7 @@ export function buildEdgePayload(vol: Volume, mask: Uint8Array, labels: LabelMap
   const roleOf = new Array<Role | null>(256).fill(null);
   for (const [L, d] of Object.entries(labels)) roleOf[+L] = d.role;
 
-  let nMuscle = 0, sumMuscle = 0, nS = 0, nV = 0, nM = 0, nBody = 0;
+  let nMuscle = 0, nMuscleHU = 0, sumMuscle = 0, nS = 0, nV = 0, nM = 0, nBody = 0;
   const inBody = new Uint8Array(plane), comp = new Int32Array(plane), stack = new Int32Array(plane);
   for (let k = range.kMin; k <= range.kMax; k++) {
     const base = k * plane;
@@ -95,7 +97,11 @@ export function buildEdgePayload(vol: Volume, mask: Uint8Array, labels: LabelMap
       const L = mask[base + p];
       if (!L) continue;
       const r = roleOf[L];
-      if (r === 'muscle') { nMuscle++; sumMuscle += data[base + p]; }
+      if (r === 'muscle') {
+        nMuscle++;
+        const v = data[base + p];
+        if (v >= MUSCLE_HU_MIN && v <= MUSCLE_HU_MAX) { nMuscleHU++; sumMuscle += v; }
+      }
       else if (r === 'sat') nS++;
       else if (r === 'vat') nV++;
       else if (r === 'imat') nM++;
@@ -107,7 +113,7 @@ export function buildEdgePayload(vol: Volume, mask: Uint8Array, labels: LabelMap
   const keep = <T extends number | null>(f: string, v: T) => (off.has(f) ? null : v);
   return {
     muscle_volume_mm3: keep('muscle_volume_mm3', mm3(nMuscle)),
-    muscle_density_hu: keep('muscle_density_hu', nMuscle ? Math.round((sumMuscle / nMuscle) * 10) / 10 : null),
+    muscle_density_hu: keep('muscle_density_hu', nMuscleHU ? Math.round((sumMuscle / nMuscleHU) * 10) / 10 : null),
     sfat_volume_mm3: keep('sfat_volume_mm3', mm3(nS)),
     vfat_volume_mm3: keep('vfat_volume_mm3', mm3(nV)),
     mfat_volume_mm3: keep('mfat_volume_mm3', mm3(nM)),

@@ -26,6 +26,9 @@ MODEL (env var) picks the backend:
             DISABLE_TTA=1 (default) turns off mirroring test-time augmentation, the largest speed win.
             Vertebra detection runs at the same time as nnU-Net, so it adds little to the total time.
             CROP_T12_L4=1 (off by default) segments only T12-L4 plus CROP_MARGIN_MM (20) mm instead of the whole scan.
+            NNUNET_RESIDENT=1 (default with NNUNET_MODEL_FOLDER) loads the model once when the server starts and keeps
+            it on the GPU, instead of starting nnUNetv2_predict (new process, imports, weights, CUDA set-up) per CT.
+            If loading fails it falls back to the command-line tool.
             A request can override it with the header X-TTA: on | off (used by benchmark.py).
             nnU-Net already runs in mixed precision (FP16) on the GPU.
             (your own model; set LABEL_SCHEME=generic or totalseg to match its label numbers)
@@ -77,6 +80,8 @@ CROP_T12_L4 = os.environ.get("CROP_T12_L4", "0") == "1"
 CROP_MARGIN_MM = float(os.environ.get("CROP_MARGIN_MM", "20"))
 # Run vertebra detection at the same time as nnU-Net (1) or after it (0).
 PARALLEL_VERTEBRAE = os.environ.get("PARALLEL_VERTEBRAE", "1") == "1"
+# Keep nnU-Net loaded between requests (see ResidentNNUNet).
+NNUNET_RESIDENT = os.environ.get("NNUNET_RESIDENT", "1") == "1"
 API_KEY = os.environ.get("API_KEY", "")
 MAX_BYTES = 1024**3
 KEEP_RUNS = 50
@@ -259,7 +264,10 @@ def check_key(key: str) -> None:
 # ---------------------------------------------------------------- routes
 @app.get("/health")
 def health():
-    return {"ok": True, "model": MODEL}
+    out = {"ok": True, "model": MODEL}
+    if MODEL == "nnunet" and NNUNET_RESIDENT and os.environ.get("NNUNET_MODEL_FOLDER"):
+        out["resident"] = "loaded" if RESIDENT.predictor is not None else "loading" if not RESIDENT.ready.is_set() else "off (" + (RESIDENT.error or "?")[:120] + ")"
+    return out
 
 
 @app.get("/device")
@@ -534,6 +542,81 @@ def crop_range(img, found: dict) -> tuple[int, int, int] | None:
 MODEL_LOCK = threading.Lock()
 
 
+class ResidentNNUNet:
+    """nnU-Net kept in memory between requests.
+
+    The command-line tool starts a new Python process for every CT: importing torch and nnU-Net, reading the
+    checkpoint, moving it to the GPU and setting up CUDA take tens of seconds on a Jetson before the first slice is
+    predicted. Here that happens once, in the background when the server starts, and each request only reads the
+    image, predicts and writes the mask, in this process and without worker processes. Requests are already
+    serialised by MODEL_LOCK, so one predictor is enough."""
+
+    def __init__(self) -> None:
+        self.predictor = None
+        self.rw = None
+        self.error = None
+        self.ready = threading.Event()
+        self.load_s = None
+
+    def start(self) -> None:
+        threading.Thread(target=self._load, daemon=True, name="nnunet-load").start()
+
+    def _load(self) -> None:
+        t0 = time.time()
+        try:
+            import torch
+            from nnunetv2.inference.predict_from_raw_data import nnUNetPredictor
+
+            dev = os.environ.get("NNUNET_DEVICE", "cuda" if torch.cuda.is_available() else "cpu")
+            if dev == "cuda":
+                torch.backends.cudnn.benchmark = True  # same patch size every call: let cuDNN pick the fastest kernels
+            folds = os.environ.get("NNUNET_FOLDS", "0").split()
+            folds = tuple(f if f == "all" else int(f) for f in folds)
+            p = nnUNetPredictor(tile_step_size=0.5, use_gaussian=True, use_mirroring=not DISABLE_TTA,
+                                perform_everything_on_device=dev == "cuda", device=torch.device(dev),
+                                verbose=False, verbose_preprocessing=False, allow_tqdm=False)
+            p.initialize_from_trained_model_folder(os.environ["NNUNET_MODEL_FOLDER"], use_folds=folds,
+                                                   checkpoint_name=os.environ.get("NNUNET_CHECKPOINT", "checkpoint_final.pth"))
+            self.rw = p.plans_manager.image_reader_writer_class()
+            self.predictor = p
+            self.load_s = round(time.time() - t0, 1)
+            print(f"nnU-Net loaded and kept in memory ({self.load_s} s, device {dev}, folds {folds})", flush=True)
+        except Exception as e:  # noqa: BLE001
+            self.error = f"{type(e).__name__}: {e}"
+            print(f"WARNING: could not keep nnU-Net in memory, using the command-line tool instead: {self.error}", flush=True)
+        finally:
+            self.ready.set()
+
+    def usable(self, run: "Run") -> bool:
+        if not self.ready.is_set():
+            run.log("INFO", "NNUNET", "model is still loading after server start; waiting for it")
+            self.ready.wait()
+        return self.predictor is not None
+
+    def predict(self, run: "Run", case: Path, out: Path, tta: bool) -> None:
+        self.predictor.use_mirroring = tta
+        with run.stage("preprocess_resident"):
+            img, props = self.rw.read_images([str(case)])
+        run.log("DEBUG", "NNUNET", f"in-memory prediction on {tuple(img.shape[1:])} voxels")
+        # Passing an output name makes nnU-Net write the mask itself, exactly as the command-line tool does.
+        self.predictor.predict_single_npy_array(img, props, None, str(out), False)
+
+
+    def free_cache(self) -> None:
+        # Hand unused GPU memory back between CTs (Jetson memory is shared with the CPU and with TotalSegmentator).
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+RESIDENT = ResidentNNUNet()
+if MODEL == "nnunet" and NNUNET_RESIDENT and os.environ.get("NNUNET_MODEL_FOLDER"):
+    RESIDENT.start()
+
+
 def run_model_serial(run: Run, ct: Path, work: Path, tta: bool = False):
     """One segmentation at a time: two runs side by side would share the GPU and both be slower or run out of memory."""
     if not MODEL_LOCK.acquire(blocking=False):
@@ -634,7 +717,20 @@ def run_model(run: Run, ct: Path, work: Path, tta: bool = False) -> tuple[Path, 
         run.tta = tta
         run.log("INFO", "NNUNET", f"test-time augmentation (mirroring) {'ON' if tta else 'OFF'}")
         with run.stage("inference"):
-            stream_cmd(run, cmd, "NNUNET")
+            done = False
+            if folder and NNUNET_RESIDENT and RESIDENT.usable(run):
+                outdir.mkdir(exist_ok=True)
+                try:
+                    RESIDENT.predict(run, case, outdir / "case", tta)  # nnU-Net adds .nii.gz
+                    done = True
+                except Exception as e:  # noqa: BLE001
+                    run.log("WARN", "NNUNET", f"in-memory prediction failed, retrying with the command-line tool: {str(e)[-200:]}")
+                    for f in outdir.glob("case.nii*"):
+                        f.unlink()
+                finally:
+                    RESIDENT.free_cache()
+            if not done:
+                stream_cmd(run, cmd, "NNUNET")
         result = sorted(outdir.glob("case.nii*"))
         if not result:
             raise RuntimeError("nnU-Net produced no output file.")
